@@ -1,0 +1,726 @@
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+class Coordinates {
+    private final Integer x;
+    private final Integer y;
+
+    public Coordinates(Integer x, Integer y) {
+        this.x = x;
+        this.y = y;
+    }
+
+    public Integer getX() { return x; }
+    public Integer getY() { return y; }
+
+    @Override
+    public String toString() {
+        return "(" + x + ", " + y + ")";
+    }
+
+    public double distanceTo(Coordinates other) {
+        return Math.sqrt(Math.pow(x - other.x, 2) + Math.pow(y - other.y, 2));
+    }
+}
+
+class Courier extends Worker {
+    public Courier(LocalTime startShift, LocalTime endShift) {
+        super(startShift, endShift);
+    }
+
+    @Override
+    public void completeWork() {
+        if (currentOrder == null || !isWorking()) {
+            return;
+        }
+
+        double distance = calculateDistance(
+                currentOrder.getStorageCoordinates(),
+                currentOrder.getUserCoordinates()
+        );
+
+        int deliverySeconds = (int) (distance * 30 + 120);
+        SimulationTime.addSeconds(deliverySeconds);
+        LocalTime deliveryTime = SimulationTime.getCurrentTime();
+
+        currentOrder.updateStatus(Order.OrderStatus.DELIVERED);
+        currentOrder.setActualDeliveryTime(deliveryTime);
+
+        System.out.println("Курьер " + id + " доставил заказ " +
+                currentOrder.getOrderId() + " в " + deliveryTime);
+
+        int returnSeconds = (int) (distance * 30);
+        SimulationTime.addSeconds(returnSeconds);
+        LocalTime returnTime = SimulationTime.getCurrentTime();
+        System.out.println("Курьер " + id + " вернулся на склад в " + returnTime);
+
+        currentOrder = null;
+        setStatus(Status.NOT_WORKING);
+    }
+
+    private double calculateDistance(Coordinates storage, Coordinates user) {
+        return storage.distanceTo(user);
+    }
+}
+
+class IdGenerator {
+    private static final AtomicInteger counter = new AtomicInteger(0);
+    private static final Random random = new Random();
+    private static final String CHAR_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+    public enum ObjectType {
+        ORDER("ORDER"),
+        USER("USER"),
+        WORKER("WORKER"),
+        WAREHOUSE("WAREHOUSE"),
+        PRODUCER("PRODUCER");
+
+        private final String prefix;
+
+        ObjectType(String prefix) {
+            this.prefix = prefix;
+        }
+
+        public String getPrefix() {
+            return prefix;
+        }
+    }
+
+    public static String generateId(ObjectType type) {
+        String prefix = type.getPrefix();
+        String timestamp = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(longToBytes(Instant.now().toEpochMilli()))
+                .substring(0, 6);
+
+        StringBuilder randomPart = new StringBuilder();
+        for (int i = 0; i < 5; i++) {
+            randomPart.append(CHAR_POOL.charAt(random.nextInt(CHAR_POOL.length())));
+        }
+
+        String counterPart = Long.toString(counter.getAndIncrement(), 36)
+                .toUpperCase();
+        counterPart = String.format("%3s", counterPart).replace(' ', '0');
+
+        return prefix + "-" + timestamp + "-" + randomPart + "-" + counterPart;
+    }
+
+    private static byte[] longToBytes(long value) {
+        byte[] result = new byte[8];
+        for (int i = 7; i >= 0; i--) {
+            result[i] = (byte)(value & 0xFF);
+            value >>= 8;
+        }
+        return result;
+    }
+}
+
+class Order {
+    private final String orderId;
+    private final String storageId;
+    private final Warehouse storage;
+    private final Coordinates storageCoordinates;
+    private final Coordinates userCoordinates;
+    private final Map<Product, Integer> originalProducts;
+    private final Map<Product, Integer> products;
+    private String courierId = "NONE";
+    private boolean enoughInStorage;
+    private boolean isPartial;
+    private OrderStatus status = OrderStatus.CREATED;
+    private LocalTime expectedDeliveryTime;
+    private LocalTime actualDeliveryTime;
+
+    public enum OrderStatus {
+        CREATED, PROCESSING, DELIVERED
+    }
+
+    public Order(Product[] products, Coordinates userCoordinates, Warehouse storage) {
+        this.orderId = IdGenerator.generateId(IdGenerator.ObjectType.ORDER);
+        this.storage = storage;
+        this.storageId = storage.getId();
+        this.userCoordinates = userCoordinates;
+        this.storageCoordinates = storage.getCoordinates();
+
+        this.originalProducts = new HashMap<>();
+        for (Product p : products) {
+            originalProducts.put(p, originalProducts.getOrDefault(p, 0) + 1);
+        }
+        this.products = new HashMap<>(originalProducts);
+    }
+
+    public String getOrderId() { return orderId; }
+    public String getStorageId() { return storageId; }
+    public Warehouse getStorage() { return storage; }
+    public Coordinates getStorageCoordinates() { return storageCoordinates; }
+    public Coordinates getUserCoordinates() { return userCoordinates; }
+    public String getCourierId() { return courierId; }
+    public OrderStatus getStatus() { return status; }
+    public boolean getEnoughInStorage() { return enoughInStorage; }
+    public Map<Product, Integer> getProducts() { return products; }
+    public Map<Product, Integer> getOriginalProducts() { return originalProducts; }
+    public boolean isPartial() { return isPartial; }
+    public LocalTime getExpectedDeliveryTime() { return expectedDeliveryTime; }
+    public LocalTime getActualDeliveryTime() { return actualDeliveryTime; }
+
+    public void setEnoughInStorage(boolean enoughInStorage) { this.enoughInStorage = enoughInStorage; }
+    public void setExpectedDeliveryTime(LocalTime expectedDeliveryTime) { this.expectedDeliveryTime = expectedDeliveryTime; }
+    public void setActualDeliveryTime(LocalTime actualDeliveryTime) { this.actualDeliveryTime = actualDeliveryTime; }
+
+    public void assignCourier(String courierId) {
+        this.courierId = courierId;
+    }
+
+    public void updateStatus(OrderStatus orderStatus) {
+        status = orderStatus;
+    }
+
+    public void markAsPartial() {
+        this.isPartial = true;
+    }
+
+    public void resetForRetry() {
+        this.status = OrderStatus.CREATED;
+        this.courierId = "NONE";
+    }
+
+    public boolean removeUnavailableProducts(Warehouse storage) {
+        Map<Product, Integer> stock = storage.getStock();
+        boolean hasAvailableItems = false;
+        Iterator<Map.Entry<Product, Integer>> it = products.entrySet().iterator();
+
+        while (it.hasNext()) {
+            Map.Entry<Product, Integer> entry = it.next();
+            Product p = entry.getKey();
+            int required = entry.getValue();
+            int available = stock.getOrDefault(p, 0);
+
+            if (available < required) {
+                if (available > 0) {
+                    entry.setValue(available);
+                    hasAvailableItems = true;
+                } else {
+                    it.remove();
+                }
+            } else {
+                hasAvailableItems = true;
+            }
+        }
+        return hasAvailableItems;
+    }
+}
+
+class Producer {
+    private final String id;
+    private final String name;
+    private final Product product;
+    private int maxCount;
+
+    public Producer(String name, Product product, int maxCount) {
+        this.id = IdGenerator.generateId(IdGenerator.ObjectType.PRODUCER);
+        this.name = name;
+        this.product = product;
+        this.maxCount = maxCount;
+    }
+
+    public String getId() { return id; }
+    public String getName() { return name; }
+    public Product getProduct() { return product; }
+    public int getMaxCount() { return maxCount; }
+
+    public void deliverToStorage(Warehouse storage, Integer requestedAmount) {
+        Map<Product, Integer> stock = storage.getStock();
+        boolean flag = false;
+
+        if (maxCount == 0){
+            flag = true;
+        }
+
+        if (maxCount < requestedAmount){
+            requestedAmount = maxCount;
+        }
+
+        if (!flag){
+            int currentAmount = stock.getOrDefault(product, 0);
+            stock.put(product, currentAmount + requestedAmount);
+
+            System.out.printf("Поставщик '%s' доставил %d ед. товара %s%n",
+                    name, requestedAmount, product.getName());
+            maxCount -= requestedAmount;
+        }
+        else{
+            System.out.printf("Поставщик '%s' ничего не доставил. Он впустую приехал.\n",
+                    name);
+        }
+    }
+}
+
+class Product {
+    private final String name;
+    private final double price;
+
+    public Product(String name, double price) {
+        this.name = name;
+        this.price = price;
+    }
+
+    public String getName() { return name; }
+    public double getPrice() { return price; }
+}
+
+class SimulationTime {
+    private static LocalTime currentTime;
+
+    public static void setTime(LocalTime time) {
+        currentTime = time;
+    }
+
+    public static LocalTime getCurrentTime() {
+        return currentTime;
+    }
+
+    public static void addSeconds(long seconds) {
+        currentTime = currentTime.plusSeconds(seconds);
+    }
+}
+
+class User {
+    private final String id;
+    private final String email;
+    private final String name;
+    private final Coordinates coordinates;
+
+    public User(String email, String name, Coordinates coordinates) {
+        this.id = IdGenerator.generateId(IdGenerator.ObjectType.USER);
+        this.email = email;
+        this.name = name;
+        this.coordinates = coordinates;
+    }
+
+    public String getId() { return id; }
+    public String getEmail() { return email; }
+    public String getName() { return name; }
+    public Coordinates getCoordinates() { return coordinates; }
+
+    public Order makeOrder(Product[] products, List<Warehouse> warehouses) {
+        Warehouse bestWarehouse = selectBestWarehouse(warehouses);
+        if (bestWarehouse == null) {
+            System.out.println("Нет доступных складов для обработки заказа");
+            return null;
+        }
+
+        Order order = new Order(products, this.coordinates, bestWarehouse);
+        bestWarehouse.addOrder(order);
+        return order;
+    }
+
+    private Warehouse selectBestWarehouse(List<Warehouse> warehouses) {
+        Warehouse bestWarehouse = null;
+        long minDeliveryTime = Long.MAX_VALUE;
+
+        for (Warehouse warehouse : warehouses) {
+            if (!warehouse.isWorking()) {
+                continue;
+            }
+
+            long deliveryTime = calculateDeliveryTime(warehouse);
+            if (deliveryTime < minDeliveryTime && warehouse.canHandleOrder()) {
+                minDeliveryTime = deliveryTime;
+                bestWarehouse = warehouse;
+            }
+        }
+
+        return bestWarehouse;
+    }
+
+    private long calculateDeliveryTime(Warehouse warehouse) {
+        double distance = coordinates.distanceTo(warehouse.getCoordinates());
+        return (long) (distance * 30) + 120; // Время доставки в секундах
+    }
+}
+
+class Warehouse {
+    private final String id;
+    private final Coordinates coordinates;
+    private final Map<Product, Integer> stock;
+    private final LocalTime startWork;
+    private final LocalTime endWork;
+
+    private final List<Producer> suppliers = new ArrayList<>();
+    private final List<Warehouseman> storekeepers = new ArrayList<>();
+    private final List<Courier> couriers = new ArrayList<>();
+    private final Queue<Order> orders = new LinkedList<>();
+
+    public Warehouse(Map<Product, Integer> stock, Coordinates coordinates, LocalTime startWork, LocalTime endWork) {
+        this.id = IdGenerator.generateId(IdGenerator.ObjectType.WAREHOUSE);
+        this.stock = stock;
+        this.coordinates = coordinates;
+        this.startWork = startWork;
+        this.endWork = endWork;
+    }
+
+    public String getId() { return id; }
+    public Map<Product, Integer> getStock() { return stock; }
+    public Coordinates getCoordinates() { return coordinates; }
+    public Queue<Order> getOrders() { return orders; }
+    public LocalTime getStartWork() { return startWork; }
+    public LocalTime getEndWork() { return endWork; }
+
+    public boolean isWorking() {
+        LocalTime currentTime = SimulationTime.getCurrentTime();
+        return !currentTime.isBefore(startWork) && !currentTime.isAfter(endWork);
+    }
+
+    public boolean canHandleOrder() {
+        return hasAvailableStorekeeper() && hasAvailableCourier();
+    }
+
+    private boolean hasAvailableStorekeeper() {
+        return storekeepers.stream().anyMatch(Warehouseman::isWorking);
+    }
+
+    private boolean hasAvailableCourier() {
+        return couriers.stream().anyMatch(Courier::isWorking);
+    }
+
+    public void addCourier(Courier courier) {
+        couriers.add(courier);
+    }
+
+    public void addSupplier(Producer supplier) {
+        suppliers.add(supplier);
+    }
+
+    public void addStorekeeper(Warehouseman storekeeper) {
+        storekeepers.add(storekeeper);
+    }
+
+    public void addOrder(Order order) {
+        long deliveryTime = calculateExpectedDeliveryTime(order);
+        LocalTime expectedDelivery = SimulationTime.getCurrentTime().plusSeconds(deliveryTime);
+        order.setExpectedDeliveryTime(expectedDelivery);
+
+        orders.offer(order);
+        System.out.println("Заказ " + order.getOrderId() + " добавлен на склад " + id +
+                ". Ожидаемое время доставки: " + expectedDelivery);
+    }
+
+    private long calculateExpectedDeliveryTime(Order order) {
+        double distance = coordinates.distanceTo(order.getUserCoordinates());
+        int assemblyTime = order.getProducts().values().stream().mapToInt(Integer::intValue).sum() * 45;
+        return (long) (distance * 30) + 120 + assemblyTime;
+    }
+
+    public void completeOrders() {
+        if (!isWorking()) {
+            System.out.println("Склад " + id + " не работает в текущее время");
+            return;
+        }
+
+        Queue<Order> pendingOrders = new LinkedList<>();
+        List<Order> incompleteOrders = new ArrayList<>();
+
+        while (!orders.isEmpty()) {
+            Order order = orders.poll();
+            boolean needSupply = false;
+            boolean missingSupplier = false;
+
+            for (Map.Entry<Product, Integer> entry : order.getOriginalProducts().entrySet()) {
+                Product p = entry.getKey();
+                int required = entry.getValue();
+                int available = stock.getOrDefault(p, 0);
+
+                if (available < required) {
+                    int deficit = required - available;
+                    if (!requestSupply(p, deficit + 10)) {
+                        missingSupplier = true;
+                    }
+                    needSupply = true;
+                }
+            }
+
+            if (missingSupplier) {
+                System.out.println("🚫 Заказ " + order.getOrderId() +
+                        " неполный: отсутствуют поставщики для некоторых товаров");
+                pendingOrders.offer(order);
+            } else if (needSupply) {
+                System.out.println("⏳ Заказ " + order.getOrderId() +
+                        " отложен: ожидается поставка товаров");
+                pendingOrders.offer(order);
+            } else {
+                if (order.removeUnavailableProducts(this)) {
+                    processOrder(order);
+                } else {
+                    System.out.println("Заказ " + order.getOrderId() +
+                            " отменен: товары отсутствуют");
+                }
+            }
+        }
+
+        orders.addAll(pendingOrders);
+
+        if (!incompleteOrders.isEmpty()) {
+            System.out.println("\n=== НЕПОЛНЫЕ ЗАКАЗЫ ТРЕБУЮТ ВНИМАНИЯ ===");
+            for (Order order : incompleteOrders) {
+                System.out.println("🛒 Заказ " + order.getOrderId() +
+                        " имеет товары без поставщиков");
+            }
+        }
+    }
+
+    private boolean requestSupply(Product product, int requestedAmount) {
+        for (Producer supplier : suppliers) {
+            if (supplier.getProduct().equals(product)) {
+                supplier.deliverToStorage(this, requestedAmount);
+                return true;
+            }
+        }
+        System.out.println("⚠️ ВНИМАНИЕ: Для товара '" + product.getName() +
+                "' нет зарегистрированных поставщиков!");
+        return false;
+    }
+
+    private void processOrder(Order order) {
+        for (Warehouseman keeper : storekeepers) {
+            if (keeper.isWorking() && keeper.getCurrentOrder() == null) {
+                keeper.setCurrentOrder(order);
+                keeper.completeWork();
+                break;
+            }
+        }
+
+        if (order.getStatus() == Order.OrderStatus.PROCESSING) {
+            for (Courier courier : couriers) {
+                if (courier.isWorking() && courier.getCurrentOrder() == null) {
+                    courier.setCurrentOrder(order);
+                    courier.completeWork();
+
+                    if (order.getActualDeliveryTime() != null) {
+                        System.out.println("✅ Заказ " + order.getOrderId() +
+                                " доставлен в " + order.getActualDeliveryTime() +
+                                " (ожидалось: " + order.getExpectedDeliveryTime() + ")");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+class Warehouseman extends Worker {
+    public Warehouseman(LocalTime startShift, LocalTime endShift) {
+        super(startShift, endShift);
+    }
+
+    @Override
+    public void completeWork() {
+        if (currentOrder == null) {
+            return;
+        }
+
+        Warehouse storage = currentOrder.getStorage();
+        Map<Product, Integer> stock = storage.getStock();
+        Map<Product, Integer> orderProducts = currentOrder.getProducts();
+        boolean canComplete = true;
+
+        for (Map.Entry<Product, Integer> entry : orderProducts.entrySet()) {
+            Product p = entry.getKey();
+            int quantity = entry.getValue();
+            if (stock.getOrDefault(p, 0) < quantity) {
+                System.out.println("Недостаточно товара '" + p.getName() +
+                        "' для заказа " + currentOrder.getOrderId());
+                canComplete = false;
+            }
+        }
+
+        if (!canComplete) {
+            System.out.println("Сборка заказа " + currentOrder.getOrderId() + " приостановлена");
+            currentOrder = null;
+            return;
+        }
+
+        int totalItems = 0;
+        for (Map.Entry<Product, Integer> entry : orderProducts.entrySet()) {
+            Product p = entry.getKey();
+            int quantity = entry.getValue();
+            stock.put(p, stock.get(p) - quantity);
+            totalItems += quantity;
+        }
+
+        currentOrder.updateStatus(Order.OrderStatus.PROCESSING);
+        System.out.println("Заказ " + currentOrder.getOrderId() + " собран и готов к доставке");
+
+        int assemblyTime = 45 * totalItems;
+        SimulationTime.addSeconds(assemblyTime);
+
+        currentOrder = null;
+    }
+}
+
+abstract class Worker {
+    public enum Status {
+        NOT_WORKING("Не работает"),
+        BUSY("Занят"),
+        SHIFT_ENDED("Смена закончилась");
+
+        private final String displayName;
+
+        Status(String displayName) {
+            this.displayName = displayName;
+        }
+
+        @Override
+        public String toString() {
+            return displayName;
+        }
+    }
+
+    protected final String id;
+    protected final LocalTime startShift;
+    protected final LocalTime endShift;
+
+    protected Status status;
+    protected Order currentOrder;
+    protected float money;
+
+    public Worker(LocalTime startShift, LocalTime endShift) {
+        this.id = IdGenerator.generateId(IdGenerator.ObjectType.WORKER);
+        this.startShift = startShift;
+        this.endShift = endShift;
+        this.status = Status.NOT_WORKING;
+        this.money = 0;
+    }
+
+    public String getId() { return id; }
+    public Order getCurrentOrder() { return currentOrder; }
+    public LocalTime getEndShift() { return endShift; }
+    public LocalTime getStartShift() { return startShift; }
+    public Status getStatus() { return status; }
+    public float getMoney() { return money; }
+
+    public void setCurrentOrder(Order currentOrder) { this.currentOrder = currentOrder; }
+    public void setStatus(Status status) { this.status = status; }
+
+    public boolean isWorking() {
+        LocalTime currentTime = SimulationTime.getCurrentTime();
+        return !currentTime.isBefore(startShift) && !currentTime.isAfter(endShift);
+    }
+
+    public void calculateSalary() {
+        int hours = (int) Duration.between(startShift, endShift).toHours();
+        money = hours * 300;
+        status = Status.SHIFT_ENDED;
+        System.out.println("Работник " + id + " заработал: " + money + " руб.");
+    }
+
+    public abstract void completeWork();
+}
+
+public class Main {
+    public static void main(String[] args) {
+        SimulationTime.setTime(LocalTime.of(8, 0));
+
+        // Создаем товары
+        Product hinkal = new Product("Хинкаль", 50.0);
+        Product bread = new Product("Хлеб", 30.0);
+
+        // Создаем склады с разным временем работы
+        Warehouse storage1 = new Warehouse(new HashMap<>(), new Coordinates(0, 0),
+                LocalTime.of(8, 0), LocalTime.of(16, 0));
+
+        Warehouse storage2 = new Warehouse(new HashMap<>(), new Coordinates(20, 20),
+                LocalTime.of(9, 0), LocalTime.of(18, 0));
+
+        Warehouse storage3 = new Warehouse(new HashMap<>(), new Coordinates(40, 40),
+                LocalTime.of(10, 0), LocalTime.of(22, 0));
+
+        // Добавляем персонал на склады
+        Warehouseman keeper1 = new Warehouseman(LocalTime.of(8, 0), LocalTime.of(16, 0));
+        Courier courier1 = new Courier(LocalTime.of(10, 0), LocalTime.of(19, 0));
+        storage1.addStorekeeper(keeper1);
+        storage1.addCourier(courier1);
+
+        Warehouseman keeper2 = new Warehouseman(LocalTime.of(9, 0), LocalTime.of(18, 0));
+        Courier courier2 = new Courier(LocalTime.of(9, 0), LocalTime.of(18, 0));
+        storage2.addStorekeeper(keeper2);
+        storage2.addCourier(courier2);
+
+        Warehouseman keeper3 = new Warehouseman(LocalTime.of(10, 0), LocalTime.of(22, 0));
+        Courier courier3 = new Courier(LocalTime.of(10, 0), LocalTime.of(22, 0));
+        storage3.addStorekeeper(keeper3);
+        storage3.addCourier(courier3);
+
+        List<Warehouse> warehouses = Arrays.asList(storage1, storage2, storage3);
+
+        // Создаем пользователей
+        User user1 = new User("user1@mail.com", "Иван Иванов", new Coordinates(15, 15));
+        User user2 = new User("user2@mail.com", "Петр Петров", new Coordinates(25, 25));
+        User user3 = new User("user3@mail.com", "Сидор Сидоров", new Coordinates(35, 35));
+
+        // Добавляем поставщиков
+        Producer supplier1 = new Producer("Старик Хинкалыч", hinkal, 20);
+        Producer supplier2 = new Producer("Пекарня №1", bread, 15);
+
+        for (Warehouse warehouse : warehouses) {
+            warehouse.addSupplier(supplier1);
+            warehouse.addSupplier(supplier2);
+        }
+
+        // Создаем заказы в разное время
+        System.out.println("=== 8:30 - Первые заказы ===");
+        SimulationTime.setTime(LocalTime.of(8, 30));
+
+        Product[] order1Products = new Product[5];
+        Arrays.fill(order1Products, hinkal);
+        Order order1 = user1.makeOrder(order1Products, warehouses);
+
+        Product[] order2Products = {hinkal, bread, hinkal};
+        Order order2 = user2.makeOrder(order2Products, warehouses);
+
+        // Поставка товаров
+        System.out.println("\n=== 9:00 - Поставка товаров ===");
+        SimulationTime.setTime(LocalTime.of(9, 0));
+        supplier1.deliverToStorage(storage1, 10);
+        supplier2.deliverToStorage(storage1, 10);
+
+        // Обработка заказов
+        System.out.println("\n=== 9:30 - Обработка заказов ===");
+        SimulationTime.setTime(LocalTime.of(9, 30));
+        for (Warehouse warehouse : warehouses) {
+            warehouse.completeOrders();
+        }
+
+        // Еще заказы в другое время
+        System.out.println("\n=== 17:00 - Вечерние заказы ===");
+        SimulationTime.setTime(LocalTime.of(17, 0));
+
+        Product[] order3Products = new Product[3];
+        Arrays.fill(order3Products, bread);
+        Order order3 = user3.makeOrder(order3Products, warehouses);
+
+        // Обработка вечерних заказов
+        System.out.println("\n=== 17:30 - Обработка вечерних заказов ===");
+        SimulationTime.setTime(LocalTime.of(17, 30));
+        for (Warehouse warehouse : warehouses) {
+            warehouse.completeOrders();
+        }
+
+        // Расчет зарплат
+        System.out.println("\n=== Конец дня - Расчет зарплат ===");
+        SimulationTime.setTime(LocalTime.of(20, 0));
+        keeper1.calculateSalary();
+        courier1.calculateSalary();
+        keeper2.calculateSalary();
+        courier2.calculateSalary();
+        keeper3.calculateSalary();
+        courier3.calculateSalary();
+
+        // Проверка работы складов в нерабочее время
+        System.out.println("\n=== 23:00 - Проверка ночью ===");
+        SimulationTime.setTime(LocalTime.of(23, 0));
+        for (Warehouse warehouse : warehouses) {
+            warehouse.completeOrders();
+        }
+    }
+}
